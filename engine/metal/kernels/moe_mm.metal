@@ -1460,6 +1460,8 @@ kernel void mm_scan6(device const uint* bcnt [[buffer(0)]], device uint* boff [[
 template <int F, int MS, int TN, int TK, int SG>
 kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[buffer(1)]],
                    device half* HS [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                   device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                   device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16;
@@ -1469,7 +1471,7 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
-    device const uchar* E = W + ulong(e) * a.gu_stride;
+    device const uchar* E = kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.gu_stride;
     device const uchar* g0 = E + a.gate_off + ulong(n0) * a.gu_row;
     device const uchar* u0 = E + a.up_off + ulong(n0) * a.gu_row;
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -1552,6 +1554,8 @@ kernel void mm_gu6(device const uchar* W [[buffer(0)]], device const half* XS [[
 template <int F, int MS, int TN, int TK, int SG>
 kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS [[buffer(1)]],
                      device float* YE [[buffer(2)]], device const int2* tiles [[buffer(3)]], constant MmArgs& a [[buffer(4)]],
+                     device const uint* smap [[buffer(5)]], device const uchar* W1 [[buffer(6)]],
+                     device const uchar* W2 [[buffer(7)]], device const uchar* W3 [[buffer(8)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                      ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int TM = 16;
@@ -1560,7 +1564,7 @@ kernel void mm_down6(device const uchar* W [[buffer(0)]], device const half* HS 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int2 tl = tiles[tg.y];
     const int e = tl.x & 0xFFFF, nsub = tl.x >> 16, row0 = tl.y, n0 = (int(tg.x) * SG + sg) * TN;
-    device const uchar* w0 = W + ulong(e) * a.d_stride + a.down_off + ulong(n0) * a.d_row;
+    device const uchar* w0 = (kArena ? arena_slot(smap[e], W, W1, W2, W3) : W + ulong(e) * a.d_stride) + a.down_off + ulong(n0) * a.d_row;
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<desc, execution_simdgroup> op;
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tH((device half*)HS, dextents<int32_t, 2>(a.n_ff, 1 << 30));

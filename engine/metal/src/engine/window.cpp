@@ -1863,8 +1863,8 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     Cached& cw = wcache_[key];
     rec_ = &cw.qsa;
-    f16_enc_ = metal_f16() && head && !stream_ && !rows_;   // decode windows of one resident sequence: not the prompt's,
-                                                            // not streaming, not batch slots
+    f16_enc_ = metal_f16() && head && !rows_;               // allow explicit STRATA_METAL_F16=1 during streaming decode;
+                                                            // auto-mode already returns false when streaming
     cuts_ = stream_ ? &cw.cuts : nullptr;
     cut_l_ = stream_ && lp_ ? &cw.cut_l : nullptr;
     std::vector<mtl::Dispatch>& ds = cw.ds;
@@ -3402,13 +3402,13 @@ int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 
 }  // namespace
 
 struct Window::PromptGemm {
-    int MT = 0, QS = 256, TM = 16, maxrows = 0, nblk_max = 0;
+    int MT = 0, QS = 256, TM = 16, ms = 4, maxrows = 0, nblk_max = 0;
     int lib = -1, lgdn = -1, lqsa = -1;
-    bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false;
-    mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
+    bool k4 = false, gu_v3 = false, dn_v3 = false, v6 = false, fused = false, flash = false;
+    mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, yf, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
-    mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
+    mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wcat, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
 };
 
@@ -3451,9 +3451,26 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.lqsa = cc(lib_prompt_qsa());
     }
     p.k4 = ::coop_k4(*cx_);
-    const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 (default: v3 with the M5's layout)
-    p.gu_v3 = p.dn_v3 = eg ? std::string(eg) == "v3" : p.k4;
-    if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
+    auto gu6_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::IQ3_XXS; };
+    auto dn6_ok = [](int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K || t == ref::IQ3_S || t == ref::IQ4_XS; };
+    bool v6_types = p.k4 && T("blk.0.ffn_gate_exps.weight").type < 144;
+    for (int l = 0; l < G_NL && v6_types; ++l) {
+        const std::string b = "blk." + std::to_string(l) + ".";
+        v6_types = gu6_ok(T(b + "ffn_gate_exps.weight").type) && dn6_ok(T(b + "ffn_down_exps.weight").type);
+    }
+    const char* eg = std::getenv("STRATA_METAL_PROMPT_EXPERTS");   // v2 | v3 | v6 (default: v6 when supported on M5)
+    const char* ev6 = std::getenv("STRATA_PROMPT_V6");
+    if (eg) {
+        const std::string s(eg);
+        p.v6 = (s == "v6") && v6_types;
+        p.gu_v3 = p.dn_v3 = (s == "v3" || p.v6);
+    } else {
+        p.v6 = v6_types && !(ev6 && std::string(ev6) == "0");
+        p.gu_v3 = p.dn_v3 = p.k4;
+    }
+    if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.v6 = p.gu_v3 = p.dn_v3 = false;
+    p.ms = 4;
+    p.fused = gdn_fused_inputs(cx_->device_name());
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
     p.flash = eq ? std::string(eq) == "flash" : p.k4;
     const size_t MT = (size_t) C;
@@ -3479,7 +3496,9 @@ bool Window::prompt_gemm_init(std::string& err) {
         const size_t mr = (size_t) p.maxrows;
         p.R = F32(MT * HC * N); p.bo = F32(MT * N); p.inj[0] = F32(MT * HC); p.inj[1] = F32(MT * HC); p.xnh = F16(MT * HC * N);
         p.V = F32(MT * (LR + HC)); p.loh = F16(MT * LR); p.mixed = F32(MT * N); p.mixh = F16(MT * N);
-        p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); p.yg = F32(MT * G_ZV);
+        if (p.fused) p.yf = F32(MT * G_GDNF);
+        else { p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); }
+        p.yg = F32(MT * G_ZV);
         p.ygh = F16(MT * G_ZV); p.gqn = F32(MT * G_HK * G_SS); p.gkn = F32(MT * G_HK * G_SS); p.gvc = F32(MT * G_ZV);
         p.ggb = F32(MT * G_HV * 2); p.gkq = F32(MT * G_HK); p.go = F32(MT * G_ZV);
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
@@ -3494,8 +3513,10 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
         p.ys = F32(MT * N); p.sgv = F32(MT);
         if (had_on_) p.mixr = F32(MT * N);
-        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR); p.Wqkv = F16((size_t) G_CONV * N);
-        p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); p.Wout = F16((size_t) N * G_QOUT);
+        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR);
+        if (p.fused) p.Wcat = F16((size_t) G_GDNF * N);
+        else { p.Wqkv = F16((size_t) G_CONV * N); p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); }
+        p.Wout = F16((size_t) N * G_QOUT);
         p.Wq = F16((size_t) G_QFULL * N); p.Wk = F16((size_t) G_KV * N); p.Wv = F16((size_t) G_KV * N); p.Wiq = F16((size_t) G_IQR * N);
         p.Wik = F16((size_t) G_ID * N); p.Wr = F16((size_t) nexp_ * N); p.Wsg = F16((size_t) N); p.Wshg = F16((size_t) NFF * N);
         p.Wshu = F16((size_t) NFF * N); p.Wshd = F16((size_t) N * NFF);
@@ -3513,8 +3534,9 @@ bool Window::prompt_gemm_init(std::string& err) {
     }
     make();
     pg_ = pg.release();
-    std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
-                         "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
+    std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, GDN %s, QSA %s, matmul2d layout %s; "
+                         "%.2f GB of buffers%s)\n", C, p.v6 ? "v6" : (p.gu_v3 ? "v3" : "v2"), p.fused ? "fused" : "split",
+                 p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
                  need / 1e9, stream_ ? ", in the expert arena while a prompt runs" : "");
     (void) err;
     return true;
@@ -3575,7 +3597,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         return P(lib, fn, c, "pg:" + (key.empty() ? fn : key));
     };
     auto gemm = [&](const mtl::Buffer& A, const mtl::Buffer& B, const mtl::Buffer& Y, int M, int Nn, int K) {
-        const int tm = 64, tn = Nn <= 64 ? 32 : 64;
+        int tm = 64, tn = Nn <= 64 ? 32 : 64;
+        gemm_tile(cx_->device_name(), Nn, K, tm, tn);
         const std::string fn = "gemm_f16_" + std::to_string(tm) + "_" + std::to_string(tn) + "_4";
         PgGemm g{M, Nn, K, 0};
         D(PP(p.lib, fn), {mtl::Arg::B(A), mtl::Arg::B(B), mtl::Arg::B(Y), mtl::Arg::V(g)}, (Nn + tn - 1) / tn, (M + tm - 1) / tm, 128);
@@ -3630,26 +3653,46 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (taps_on_ && tap_block_input_ && tap_slot_[l] >= 0) tap_block_dispatch(ds, l, p.mixed, N, tap_pro_buf(std::max(p.MT, T) + MAXT), T);   // DFlash2 block-input
         if (l % 4 != 3) {
             const int gi = l - l / 4;
-            dq(TN(b + "attn_qkv.weight"), p.Wqkv);
-            dq(TN(b + "attn_gate.weight"), p.Wz);
-            dq(TN(b + "ssm_alpha.weight"), p.Wal);
-            dq(TN(b + "ssm_beta.weight"), p.Wbe);
-            dq(TN(b + "ssm_out.weight"), p.Wout);
-            gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
-            gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
-            gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
-            gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
-            D(PP(p.lgdn, "gdn_pre"),
-              {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
-               mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
-               mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
-               mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            dq(TN(b + "ssm_out.weight"), p.Wout);
+            if (p.fused) {
+                dq(TN(b + "attn_qkv.weight"), p.Wcat, 0);
+                dq(TN(b + "attn_gate.weight"), p.Wcat, (size_t) 2 * G_CONV * N);
+                dq(TN(b + "ssm_alpha.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV) * N);
+                dq(TN(b + "ssm_beta.weight"), p.Wcat, (size_t) 2 * (G_CONV + G_ZV + G_HV) * N);
+                gemm(p.mixh, p.Wcat, p.yf, T, G_GDNF, N);
+                D(PP(p.lgdn, "gdn_pre", mtl::Constants().i(7, G_GDNF), "gdn_pre_f"),
+                  {mtl::Arg::B(p.yf, 0), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
+                   mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV)), mtl::Arg::B(p.yf, (size_t) 4 * (G_CONV + G_ZV + G_HV)),
+                   mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
+                   mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
+                   mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            } else {
+                dq(TN(b + "attn_qkv.weight"), p.Wqkv);
+                dq(TN(b + "attn_gate.weight"), p.Wz);
+                dq(TN(b + "ssm_alpha.weight"), p.Wal);
+                dq(TN(b + "ssm_beta.weight"), p.Wbe);
+                gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
+                gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
+                gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
+                gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
+                D(PP(p.lgdn, "gdn_pre"),
+                  {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
+                   mtl::Arg::B(p.al), mtl::Arg::B(p.be), mtl::Arg::B(W_, TN(b + "ssm_dt.bias").offset), mtl::Arg::B(W_, TN(b + "ssm_a").offset),
+                   mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb), mtl::Arg::B(p.gkq),
+                   mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
+            }
             D(PP(p.lgdn, gdn_scan_name(cx_->device_name(), T), mtl::Constants().i(6, 0), gdn_scan_name(cx_->device_name(), T)),
               {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(p.gqn), mtl::Arg::B(p.gkn), mtl::Arg::B(p.gvc), mtl::Arg::B(p.ggb),
                mtl::Arg::B(p.gkq), mtl::Arg::B(p.go), mtl::Arg::V(ga)}, G_HV * 4, 1, 32 * 4);
-            D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
-                                       mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
+            if (p.fused) {
+                D(PP(p.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
+                  {mtl::Arg::B(p.go), mtl::Arg::B(p.yf, (size_t) 4 * G_CONV), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
+                   mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
+            } else {
+                D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
+                                           mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
+            }
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
         } else {
             const int qi = l / 4;
@@ -3722,13 +3765,13 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         // tile is the layer's own quant type's, so a K-quant layer's gate/up grid is 640 / 16 and not 640 / 64
         const MoeTile gu_t = p.gu_v3 ? MoeTile{"_16_32_32_4", GU3_TN} : gu2_tile(eg.type);
         const MoeTile dn_t = p.dn_v3 ? MoeTile{"_16_64_32_2", DN3_TN} : dn2_tile(ed.type);
-        PgPlan pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) p.TM, (uint32_t) nblk,
-                  (uint32_t) moe_grid_x(NFF, gu_t.tn, p.gu_v3 ? GU3_SG : 1),
-                  (uint32_t) moe_grid_x(N, dn_t.tn, p.dn_v3 ? DN3_SG : 1)};
+        PgPlan pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) (p.v6 ? p.ms : p.TM), (uint32_t) nblk,
+                  (uint32_t) (p.v6 ? moe_grid_x(NFF, 16, 4) : moe_grid_x(NFF, gu_t.tn, p.gu_v3 ? GU3_SG : 1)),
+                  (uint32_t) (p.v6 ? moe_grid_x(N, 32, 4) : moe_grid_x(N, dn_t.tn, p.dn_v3 ? DN3_SG : 1))};
         const uint32_t nclr = (uint32_t) p.maxrows;
         D(PP(p.lib, "mm_clear"), {mtl::Arg::B(p.stok), mtl::Arg::V(nclr)}, (p.maxrows + 255) / 256, 1, 256);
         D(PP(p.lib, "mm_hist"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
-        D(PP(p.lib, "mm_scan"), {mtl::Arg::B(p.bcnt), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.tiles),
+        D(PP(p.lib, p.v6 ? "mm_scan6" : "mm_scan"), {mtl::Arg::B(p.bcnt), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.tiles),
                                  mtl::Arg::B(p.meta), mtl::Arg::V(pa)}, 1, 1, nexp_);
         D(PP(p.lib, "mm_place"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff),
                                   mtl::Arg::B(p.stok), mtl::Arg::B(p.sw), mtl::Arg::B(p.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
@@ -3759,11 +3802,12 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const std::string ak = stream_ ? "#arena" : "";
         mtl::Dispatch gu;
         {
-            const std::string fn = "mm_gu" + std::string(p.gu_v3 ? "3_" : "2_") + std::to_string(eg.type) + gu_t.name;
-            mtl::Constants c = p.gu_v3 ? mtl::Constants().b(7, p.k4) : mtl::Constants().i(5, 0);
+            const std::string fn = p.v6 ? "mm_gu6_" + std::to_string(eg.type) + "_" + std::to_string(p.ms) + "_16_32_4"
+                                        : "mm_gu" + std::string(p.gu_v3 ? "3_" : "2_") + std::to_string(eg.type) + gu_t.name;
+            mtl::Constants c = (p.v6 || p.gu_v3) ? mtl::Constants().b(7, p.k4) : mtl::Constants().i(5, 0);
             if (stream_) c.b(20, true);
             gu.p = PP(p.lib, fn, c, fn + ak);
-            gu.tg[0] = p.gu_v3 ? 32 * GU3_SG : 64;
+            gu.tg[0] = p.v6 ? 128 : (p.gu_v3 ? 32 * GU3_SG : 64);
         }
         gu.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(p.XS), mtl::Arg::B(p.HS), mtl::Arg::B(p.tiles), mtl::Arg::V(ma)};
         arena_args(gu);
@@ -3774,11 +3818,12 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (hd) had_rows_ind(ds, p.lib, "pg:", p.HS, p.meta);
         mtl::Dispatch dn;
         {
-            const std::string fn = "mm_down" + std::string(p.dn_v3 ? "3_" : "2_") + std::to_string(ed.type) + dn_t.name;
-            mtl::Constants c = p.dn_v3 ? mtl::Constants().b(7, p.k4) : mtl::Constants();
+            const std::string fn = p.v6 ? "mm_down6_" + std::to_string(ed.type) + "_" + std::to_string(p.ms) + "_32_32_4"
+                                        : "mm_down" + std::string(p.dn_v3 ? "3_" : "2_") + std::to_string(ed.type) + dn_t.name;
+            mtl::Constants c = (p.v6 || p.dn_v3) ? mtl::Constants().b(7, p.k4) : mtl::Constants();
             if (stream_) c.b(20, true);
             dn.p = PP(p.lib, fn, c, fn + ak);
-            dn.tg[0] = p.dn_v3 ? 32 * DN3_SG : 64;
+            dn.tg[0] = p.v6 ? 128 : (p.dn_v3 ? 32 * DN3_SG : 64);
         }
         dn.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(p.HS), mtl::Arg::B(p.YE), mtl::Arg::B(p.tiles), mtl::Arg::V(ma)};
         arena_args(dn);
