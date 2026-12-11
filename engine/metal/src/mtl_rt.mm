@@ -555,11 +555,13 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
             [enc setBytes:a.bytes.data() length:a.bytes.size() atIndex:i];
     }
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
-    if (d.indirect)
-        [enc dispatchThreadgroupsWithIndirectBuffer:B(*d.indirect)
-                               indirectBufferOffset:d.ind_off
+    if (d.indirect) {
+        size_t offset;
+        id<MTLBuffer> indirect = BO(*d.indirect, d.ind_off, offset);
+        [enc dispatchThreadgroupsWithIndirectBuffer:indirect
+                               indirectBufferOffset:offset
                               threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
-    else
+    } else
         [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }
@@ -604,11 +606,13 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
         }
     }
     if (d.tg_mem) [enc setThreadgroupMemoryLength:(d.tg_mem + 15) / 16 * 16 atIndex:0];
-    if (d.indirect)
-        [enc dispatchThreadgroupsWithIndirectBuffer:B(*d.indirect)
-                               indirectBufferOffset:d.ind_off
+    if (d.indirect) {
+        size_t offset;
+        id<MTLBuffer> indirect = BO(*d.indirect, d.ind_off, offset);
+        [enc dispatchThreadgroupsWithIndirectBuffer:indirect
+                               indirectBufferOffset:offset
                               threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
-    else
+    } else
         [enc dispatchThreadgroups:MTLSizeMake(d.grid[0], d.grid[1], d.grid[2])
             threadsPerThreadgroup:MTLSizeMake(d.tg[0], d.tg[1], d.tg[2])];
 }

@@ -605,7 +605,8 @@ private:
 public:
     bool prompt_gemm_on(int64_t n) const;
     bool prompt_gemm_init(std::string& err);
-    bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err);
+    bool prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, bool next_chunk, std::string& err);
+    bool next_prompt_chunk_ = false;
     int prompt_chunk_rows() const;
     void prompt_region(bool hold) { if (stream_ && st_ && st_->ready()) st_->hold_region(hold); }
     void stream_report(FILE* f) const {
@@ -622,6 +623,7 @@ public:
         if (run_cut_l_ && (size_t) s < run_cut_l_->size()) s = (*run_cut_l_)[(size_t) s];   // (looped: the cut's physical layer)
         st_->at_layer(s, seg_T_, TOPK, cut_ids_ ? cut_ids_ : ids_.as<int32_t>(), st_pred_ && !cut_ids_ ? predL_.as<float>() + (size_t) s * MAXT * 512 : nullptr,
                       predL2_.ptr && !cut_ids_ ? predL2_.as<float>() + (size_t) s * MAXT * 512 : nullptr);
+        if (cut_ids_ && next_prompt_chunk_ && s == G_NL - 1) st_->prefetch_prompt_layer(0);
     }
 private:
     std::vector<float> ple_hist_;    // NG_HIST x hc_dim normalized rows, row-fastest
@@ -3479,16 +3481,17 @@ bool Window::prompt_gemm_init(std::string& err) {
     const int MB = (int) max_cells_ / 4 + 2;
     // the buffers: measured first, then placed - on a streaming Mac inside the expert arena (a region of its slots
     // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated
-    uint64_t need = 0;
+    size_t cursor = 0;
     uint8_t* region = nullptr;
+    mtl::Buffer storage;
     bool measure = true;
     auto AB = [&](size_t bytes) -> mtl::Buffer {
-        const size_t b = (bytes + 16383) / 16384 * 16384;
-        if (measure) { need += b; return mtl::Buffer{}; }
-        if (region == nullptr) return cx_->alloc(bytes);
-        mtl::Buffer r = cx_->wrap(region, b);
-        region += b;
-        return r;
+        const size_t offset = cursor;
+        const size_t aligned_bytes = (bytes + 16383) / 16384 * 16384;
+        cursor += aligned_bytes;
+        if (measure) return {};
+        if (region) return cx_->wrap(region + offset, aligned_bytes);
+        return view_of(storage, offset, bytes);
     };
     auto F32 = [&](size_t n) { return AB(4 * n); };
     auto F16 = [&](size_t n) { return AB(2 * n); };
@@ -3496,41 +3499,63 @@ bool Window::prompt_gemm_init(std::string& err) {
         const size_t mr = (size_t) p.maxrows;
         p.R = F32(MT * HC * N); p.bo = F32(MT * N); p.inj[0] = F32(MT * HC); p.inj[1] = F32(MT * HC); p.xnh = F16(MT * HC * N);
         p.V = F32(MT * (LR + HC)); p.loh = F16(MT * LR); p.mixed = F32(MT * N); p.mixh = F16(MT * N);
+        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR);
+        if (ple_on_) {
+            p.pkey = F32(MT * G_HCD); p.pval = F32(MT * N); p.normW = F32(MT * G_HCD);
+        }
+        const size_t widest_projection = std::max({(size_t) G_GDNF, (size_t) G_QOUT, (size_t) NFF,
+                                                  (size_t) nexp_, (size_t) N, (size_t) G_HCD});
+        const mtl::Buffer weights = F16(widest_projection * N);
+        p.Wcat = p.Wqkv = p.Wz = p.Wal = p.Wbe = p.Wout = weights;
+        p.Wr = p.Wsg = p.Wshd = p.Wpk = p.Wpv = weights;
+
+        const size_t scratch = cursor;
         if (p.fused) p.yf = F32(MT * G_GDNF);
         else { p.qkv = F32(MT * G_CONV); p.z = F32(MT * G_ZV); p.al = F32(MT * G_HV); p.be = F32(MT * G_HV); }
         p.yg = F32(MT * G_ZV);
         p.ygh = F16(MT * G_ZV); p.gqn = F32(MT * G_HK * G_SS); p.gkn = F32(MT * G_HK * G_SS); p.gvc = F32(MT * G_ZV);
         p.ggb = F32(MT * G_HV * 2); p.gkq = F32(MT * G_HK); p.go = F32(MT * G_ZV);
+        const size_t gdn_end = cursor;
+        cursor = scratch;
+        p.Wq = F16((size_t) G_QFULL * N); p.Wk = F16((size_t) G_KV * N); p.Wv = F16((size_t) G_KV * N);
+        p.Wiq = F16((size_t) G_IQR * N); p.Wik = F16((size_t) G_ID * N);
         p.qfull = F32(MT * G_QFULL); p.kcur = F32(MT * G_KV); p.vcur = F32(MT * G_KV); p.iqr = F32(MT * G_IQR); p.ikr = F32(MT * G_ID);
         p.qcur = F32(MT * G_QOUT); p.qcurh = F16(MT * G_QOUT); p.qidx = F32(MT * G_IH * G_ID); p.scores = F32(MT * (size_t) MB);
         p.qids = AB(4 * MT * G_BUD);
         p.part = p.flash ? F32(16) : F32((size_t) p.QS * G_QCHUNKS * G_QH * (G_QD + 2));
-        p.XQ = F32(4 * MT * G_QOUT + 3 * (size_t) p.QS * G_QOUT + MT * G_QOUT / 16); p.xqh = F16(MT * G_QOUT);
+        p.XQ = p.flash ? mtl::Buffer{} : F32(MT * G_QOUT); p.xqh = F16(MT * G_QOUT);
+        const size_t qsa_end = cursor;
+        cursor = scratch;
         p.logits = F32(MT * nexp_); p.ids = AB(4 * MT * TOPK); p.wts = F32(MT * TOPK);
         p.bcnt = AB(4 * (size_t) p.nblk_max * nexp_); p.boff = AB(4 * (size_t) p.nblk_max * nexp_);
         p.eoff = AB(4 * nexp_); p.tiles = AB(8 * (mr / p.TM + 1)); p.meta = AB(64);
-        p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK); p.XS = F16(mr * N); p.HS = F16(mr * NFF);
-        p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
+        p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK);
+        p.YE = F32(mr * N); p.XS = p.YE; p.HS = F16(mr * NFF);
+        p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
+        p.Wshg = F16((size_t) NFF * N); p.Wshu = F16((size_t) NFF * N);
         p.ys = F32(MT * N); p.sgv = F32(MT);
         if (had_on_) p.mixr = F32(MT * N);
-        p.WD = F16((size_t) (LR + HC) * HC * N); p.WU = F16((size_t) HC * N * LR);
-        if (p.fused) p.Wcat = F16((size_t) G_GDNF * N);
-        else { p.Wqkv = F16((size_t) G_CONV * N); p.Wz = F16((size_t) G_ZV * N); p.Wal = F16((size_t) G_HV * N); p.Wbe = F16((size_t) G_HV * N); }
-        p.Wout = F16((size_t) N * G_QOUT);
-        p.Wq = F16((size_t) G_QFULL * N); p.Wk = F16((size_t) G_KV * N); p.Wv = F16((size_t) G_KV * N); p.Wiq = F16((size_t) G_IQR * N);
-        p.Wik = F16((size_t) G_ID * N); p.Wr = F16((size_t) nexp_ * N); p.Wsg = F16((size_t) N); p.Wshg = F16((size_t) NFF * N);
-        p.Wshu = F16((size_t) NFF * N); p.Wshd = F16((size_t) N * NFF);
+        const size_t moe_end = cursor;
+        cursor = scratch;
         if (ple_on_) {
-            p.emb = F32(MT * N); p.embh = F16(MT * N); p.pkey = F32(MT * G_HCD); p.pval = F32(MT * N); p.keyn = F32(MT * G_HCD);
-            p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD); p.normW = F32(MT * G_HCD);
-            p.Wpk = F16((size_t) G_HCD * N); p.Wpv = F16((size_t) N * N);
+            p.emb = F32(MT * N); p.embh = F16(MT * N);
+            const size_t embeddings_end = cursor;
+            cursor = scratch;
+            p.keyn = F32(MT * G_HCD); p.qn = F32(MT * G_HCD); p.gated = F32(MT * G_HCD);
+            cursor = std::max(cursor, embeddings_end);
         }
+        cursor = std::max({cursor, gdn_end, qsa_end, moe_end});
     };
     make();
+    const size_t need = cursor;
+    cursor = 0;
     measure = false;
     if (stream_) {
         region = st_->region(need);
         if (region == nullptr) { err = "metal prompt: no arena region for the prompt buffers"; return false; }
+    } else {
+        storage = cx_->alloc(need);
+        if (!storage.handle) { err = "metal prompt: cannot allocate prompt scratch"; return false; }
     }
     make();
     pg_ = pg.release();
@@ -3542,7 +3567,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     return true;
 }
 
-bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err) {
+bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, bool next_chunk, std::string& err) {
     PromptGemm& p = *pg_;
     // p.meta's indirect grids are mm_scan's to write, one layer's worth per layer (it knows the tile count, and the
     // plan carries the grid x of that layer's tiles): the gate/up grid is not one number for the whole chunk, since
@@ -3551,6 +3576,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
+    if (stream_) st_->prefetch_prompt_layer(0);
     if (pend_fold_ > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
         nb_ = false;
@@ -3641,8 +3667,8 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     if (ple_on_) {
         act16(p.emb, p.embh, (size_t) T * N);
         dq(TN("blk.1.ple_key.weight"), p.Wpk);
-        dq(TN("blk.1.ple_value.weight"), p.Wpv);
         gemm(p.embh, p.Wpk, p.pkey, T, G_HCD, N);
+        dq(TN("blk.1.ple_value.weight"), p.Wpv);
         gemm(p.embh, p.Wpv, p.pval, T, N, N);
     }
     const int MB = (int) max_cells_ / 4 + 2;
@@ -3654,7 +3680,6 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         if (l % 4 != 3) {
             const int gi = l - l / 4;
             PgGdnP ga{(uint32_t) T, G_HK, G_HV, G_CONV, eps_, 0};
-            dq(TN(b + "ssm_out.weight"), p.Wout);
             if (p.fused) {
                 dq(TN(b + "attn_qkv.weight"), p.Wcat, 0);
                 dq(TN(b + "attn_gate.weight"), p.Wcat, (size_t) 2 * G_CONV * N);
@@ -3669,12 +3694,12 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                    mtl::Arg::B(ghist_[1 - hp_][(size_t) gi]), mtl::Arg::V(ga)}, G_HK + G_HV / 2, T, 256);
             } else {
                 dq(TN(b + "attn_qkv.weight"), p.Wqkv);
-                dq(TN(b + "attn_gate.weight"), p.Wz);
-                dq(TN(b + "ssm_alpha.weight"), p.Wal);
-                dq(TN(b + "ssm_beta.weight"), p.Wbe);
                 gemm(p.mixh, p.Wqkv, p.qkv, T, G_CONV, N);
+                dq(TN(b + "attn_gate.weight"), p.Wz);
                 gemm(p.mixh, p.Wz, p.z, T, G_ZV, N);
+                dq(TN(b + "ssm_alpha.weight"), p.Wal);
                 gemm(p.mixh, p.Wal, p.al, T, G_HV, N);
+                dq(TN(b + "ssm_beta.weight"), p.Wbe);
                 gemm(p.mixh, p.Wbe, p.be, T, G_HV, N);
                 D(PP(p.lgdn, "gdn_pre"),
                   {mtl::Arg::B(p.qkv), mtl::Arg::B(ghist_[hp_][(size_t) gi]), mtl::Arg::B(W_, TN(b + "ssm_conv1d.weight").offset),
@@ -3693,19 +3718,27 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 D(PP(p.lgdn, "gdn_post"), {mtl::Arg::B(p.go), mtl::Arg::B(p.z), mtl::Arg::B(W_, TN(b + "ssm_norm.weight").offset),
                                            mtl::Arg::B(p.ygh), mtl::Arg::B(p.yg), mtl::Arg::V(ga)}, G_HV, T, 128);
             }
+            dq(TN(b + "ssm_out.weight"), p.Wout);
             gemm(p.ygh, p.Wout, p.bo, T, N, G_ZV);
         } else {
             const int qi = l / 4;
             dq(TN(b + "attn_q.weight"), p.Wq);
+            nb_ = stream_;
             dq(TN(b + "attn_k.weight"), p.Wk);
+            nb_ = stream_;
             dq(TN(b + "attn_v.weight"), p.Wv);
+            nb_ = stream_;
             dq(TN(b + "indexer.q_proj.weight"), p.Wiq);
+            nb_ = stream_;
             dq(TN(b + "indexer.k_proj.weight"), p.Wik);
-            dq(TN(b + "attn_output.weight"), p.Wout);
             gemm(p.mixh, p.Wq, p.qfull, T, G_QFULL, N);
+            nb_ = stream_;
             gemm(p.mixh, p.Wk, p.kcur, T, 512, N);
+            nb_ = stream_;
             gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
+            nb_ = stream_;
             gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
+            nb_ = stream_;
             gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
             QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
             D(PP(p.lqsa, "qsa_prep", qsa_c(), qsa_k()),
@@ -3741,6 +3774,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 }
                 act16(p.XQ, p.xqh, (size_t) T * G_QOUT);
             }
+            dq(TN(b + "attn_output.weight"), p.Wout);
             gemm(p.xqh, p.Wout, p.bo, T, N, G_QOUT);
         }
         if (l == 0 && ple_on_) {
@@ -3753,10 +3787,6 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                            &td_ = TN(b + "ffn_down_shexp.weight"), &eg = TN(b + "ffn_gate_exps.weight"),
                            &ed = TN(b + "ffn_down_exps.weight");
         dq(tr, p.Wr);
-        dq(tsg, p.Wsg);
-        dq(tg_, p.Wshg);
-        dq(tu_, p.Wshu);
-        dq(td_, p.Wshd);
         gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
         const uint32_t nt = (uint32_t) T;
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
@@ -3833,11 +3863,18 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
         D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
           (T * N + 255) / 256, 1, 256);
+        nb_ = stream_;
+        dq(tg_, p.Wshg);
+        nb_ = stream_;
+        dq(tu_, p.Wshu);
         gemm(p.mixh, p.Wshg, p.gsh, T, NFF, N);
+        nb_ = stream_;
         gemm(p.mixh, p.Wshu, p.ush, T, NFF, N);
         const uint32_t nh = (uint32_t) T * NFF;
         D(PP(p.lib, "swiglu_h"), {mtl::Arg::B(p.gsh), mtl::Arg::B(p.ush), mtl::Arg::B(p.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
+        dq(td_, p.Wshd);
         gemm(p.hh, p.Wshd, p.ys, T, N, NFF);
+        dq(tsg, p.Wsg);
         gemm(p.mixh, p.Wsg, p.sgv, T, 1, N);
         const uint32_t oa[2] = {(uint32_t) T, N};
         D(PP(p.lib, "moe_out"), {mtl::Arg::B(p.yr), mtl::Arg::B(p.ys), mtl::Arg::B(p.sgv), mtl::Arg::B(p.bo), mtl::Arg::V(oa)},
@@ -3893,9 +3930,11 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     const double t0 = now_ms();
     if (stream_) {
         seg_T_ = T;
+        next_prompt_chunk_ = next_chunk;
         cut_ids_ = p.ids.as<int32_t>();
         cx_->run_graph_seg(ds, cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
         cut_ids_ = nullptr;
+        next_prompt_chunk_ = false;
     } else {
         cx_->run_graph(ds);
     }
@@ -4200,7 +4239,8 @@ bool prompt_run_rows(const int64_t* tokens, int64_t n, int64_t pos0,
             for (int64_t c = 0; c < n && ok; c += C) {
                 const int k = (int) std::min<int64_t>(C, n - c);
                 for (int i = 0; i < k; ++i) tk32[(size_t) i] = (int32_t) tokens[c + i];
-                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, err) && (!on_chunk || on_chunk(nullptr, k, pos0 + c, err));
+                ok = g_window->prompt_chunk(tk32.data(), k, pos0 + c, c + k < n, err) &&
+                     (!on_chunk || on_chunk(nullptr, k, pos0 + c, err));
             }
             g_window->prompt_region(false);
             return ok;

@@ -95,6 +95,7 @@ public:
     // finish_layer(), so a caller that does not split is unchanged.
     void begin_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
     void finish_layer();
+    void prefetch_prompt_layer(int layer);
     bool pending(int l, int e) const;
     // the smap value expert e of ordinal l has, or will have once its read completes (~0 when it has no slot)
     uint32_t slot_code_of(int l, int e) const {

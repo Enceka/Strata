@@ -864,21 +864,7 @@ void ExpertStream::finish_layer() {
     if (prompt) {
         // a chunk uses nearly all of the next layer's experts: every one not in the arena is streamed in behind this
         // layer's compute, into the LRU tail (the decode-hot experts stay)
-        if (l + 1 < nl_) {
-            bool any = false;
-            std::lock_guard<std::mutex> g(mu_);
-            const int ln = l + 1;
-            for (int e = 0; e < ne_; ++e) {
-                if (where_[(size_t) (ln * NE + e)] >= 0) continue;
-                const int s = victim(lay_[(size_t) ln].cls);
-                if (s < 0) break;
-                submit(s, ln, e, false);
-                slots_[(size_t) s].pin = stamp_;
-                ++p_streamed_;
-                any = true;
-            }
-            if (any) cv_.notify_all();
-        }
+        prefetch_prompt_layer(l + 1);
         (prompt ? p_host_ms_ : host_ms_) += now_ms() - t0;
         return;
     }
@@ -888,6 +874,24 @@ void ExpertStream::finish_layer() {
         if (pre_k2_ > 0 && pred2 && l + 2 < nl_) ahead(l + 2, T, pred2, pre_k2_);
     }
     host_ms_ += now_ms() - t0;
+}
+
+void ExpertStream::prefetch_prompt_layer(int layer) {
+    if (fake_ || layer < 0 || layer >= nl_) return;
+    bool submitted = false;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (int expert = 0; expert < ne_; ++expert) {
+            if (where_[(size_t) (layer * NE + expert)] >= 0) continue;
+            const int slot = victim(lay_[(size_t) layer].cls);
+            if (slot < 0) break;
+            submit(slot, layer, expert, false);
+            slots_[(size_t) slot].pin = stamp_;
+            ++p_streamed_;
+            submitted = true;
+        }
+    }
+    if (submitted) cv_.notify_all();
 }
 
 // A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
